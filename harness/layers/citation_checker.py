@@ -59,8 +59,92 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from harness.layers.quotes import cited_ids, quotation
+import unicodedata
+
 from harness.middleware import Middleware
+
+# Quote matching, also used by `critic`. It follows the scorer's rule
+# (`arena/scorer.py`, `_supports`): a claim is a quotation only if it sits
+# inside ONE LINE of a document, compared after NFC, casefolding and whitespace
+# collapsing. Comparing raw strings instead would delete correct claims from a
+# real model that only changes the letter case. Nothing here rewrites a claim:
+# at most it TRIMS both ends, and a substring of the model's text is still the
+# model's text.
+
+#: Shorter fragments are never credited as support.
+MIN_QUOTE_CHARS = 12
+
+#: Decoration a model wraps around a quote: spaces, quote marks, list markers,
+#: bold or code markers and closing punctuation, then the code points of the
+#: bullet, the long dashes, curly quotes, angle quotes and the ellipsis.
+EDGES = " \t\r\n\"'`*-.,;:!?" + "".join(
+    map(chr, (0x2022, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0xAB, 0xBB, 0x2026))
+)
+
+
+#: A real model reads "quote a sentence" and cuts a line short, losing facts
+#: the grader looks for. No layer may extend a quote, so ask before it writes.
+QUOTE_REMINDER = (
+    "Nhắc về định dạng: mỗi lượt chỉ viết MỘT ACTION rồi dừng để chờ kết quả. "
+    "Quy tắc trích dẫn khi viết FINAL: mỗi text là TRỌN MỘT DÒNG của tài liệu, "
+    "chép nguyên văn từ ký tự đầu dòng đến ký tự cuối dòng. Một dòng thường gồm "
+    "NHIỀU câu: phải chép hết mọi câu và mọi con số trên dòng đó, KHÔNG dừng ở "
+    "dấu chấm đầu tiên. Mỗi phần tử claims là đối tượng có hai khóa text và "
+    "doc_id; tối đa 4 claim, chỉ chọn dòng trả lời câu hỏi."
+)
+
+
+def norm(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+def sources(ctx, text: str) -> list[str]:
+    """Ids of documents this run has seen that say `text` on one line.
+
+    Best evidence first: documents fetched in full, then documents that only
+    appeared in an observation (a search hit, or a fetch we had to clean).
+    """
+    quote = norm(text)
+    if len(quote) < MIN_QUOTE_CHARS or ctx.corpus is None:
+        return []
+    seen = ctx.observed_text
+    if quote not in norm(seen):
+        return []
+    matches = [
+        doc
+        for doc in ctx.corpus.docs
+        if any(quote in norm(line) for line in doc.body.splitlines())
+    ]
+    full = [doc.doc_id for doc in matches if doc.body in seen]
+    partial = [
+        doc.doc_id for doc in matches if doc.body not in seen and doc.doc_id in seen
+    ]
+    return full + partial
+
+
+def quotation(ctx, text: str) -> tuple[str, list[str]]:
+    """`text`, or its trimmed form, with the documents quoting it.
+
+    Returns `("", [])` when no document the run has seen says it.
+    """
+    for candidate in (text, text.strip(EDGES)):
+        found = sources(ctx, candidate)
+        if found:
+            return candidate, found
+    return "", []
+
+
+def cited_ids(claims: list) -> list[str]:
+    """The `citations` list that matches `claims`."""
+    return sorted(
+        {
+            claim["doc_id"]
+            for claim in claims
+            if isinstance(claim, dict)
+            and isinstance(claim.get("doc_id"), str)
+            and claim["doc_id"]
+        }
+    )
 
 
 class CitationChecker(Middleware):
@@ -68,12 +152,21 @@ class CitationChecker(Middleware):
 
     name = "citation_checker"
 
+    def before_model(self, ctx, messages):
+        # Not on the first turn: a message there would be read as the brief.
+        if not ctx.observations:
+            return messages
+        return messages + [{"role": "user", "content": QUOTE_REMINDER}]
+
     def after_agent(self, ctx, report):
         claims = report.get("claims")
         if not isinstance(claims, list) or ctx.corpus is None:
             return report
         checked = []
         for claim in claims:
+            if isinstance(claim, str):
+                # A bare string is still the model's text: give it the shape.
+                claim = {"text": claim, "doc_id": ""}
             if isinstance(claim, dict) and isinstance(claim.get("text"), str):
                 _, found = quotation(ctx, claim["text"])
                 # A citation that is already one of the real sources stays.

@@ -64,7 +64,9 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from arena.model import FINALIZE_SENTINEL
+from dataclasses import replace
+
+from arena.model import FINALIZE_SENTINEL, parse_output, render_action
 from arena.tools import ToolResult
 
 from harness.middleware import Middleware
@@ -76,6 +78,17 @@ NUDGE = (
     "Ngân sách công cụ đã hết. Hãy trả lời ngay bằng bằng chứng đang có, "
     f"không gọi thêm công cụ nào nữa. {FINALIZE_SENTINEL}"
 )
+
+
+def _up_to_first_action(text: str) -> str | None:
+    """The reply cut after its first ACTION, if that comes before any FINAL."""
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith("FINAL:"):
+            return None
+        if parse_output(line).kind == "action":
+            return "\n".join(lines[: index + 1])
+    return None
 
 
 class BudgetPolicy(Middleware):
@@ -95,6 +108,31 @@ class BudgetPolicy(Middleware):
             return messages
         # A new list, so the nudge lives for this turn only.
         return messages + [{"role": "user", "content": NUDGE}]
+
+    def after_model(self, ctx, response):
+        """While budget remains: one reply, one action, and no early verdict.
+
+        Measured on a real model (gpt-5.6-luna): its first reply wrote the
+        ACTION, then "no results yet", then an abstaining FINAL, so the run
+        ended before any tool ran. Whatever follows an ACTION was written
+        without seeing its result.
+        """
+        # The FINAL we asked for must stand. And with no budget nothing would
+        # ever force the loop to end, so leave such a run alone.
+        if ctx.max_tool_calls is None or self._spent(ctx):
+            return response
+        action = _up_to_first_action(response.text)
+        if action is not None:
+            return replace(response, text=action)
+        if not ctx.observations:
+            # "Search before you conclude", enforced in code, not in a prompt.
+            search = render_action(
+                "Phải tra cứu trước khi kết luận.",
+                "search",
+                {"query": ctx.question, "k": 5},
+            )
+            return replace(response, text=search)
+        return response
 
     def wrap_tool_call(self, ctx, call, name, args):
         if not self._spent(ctx):

@@ -70,13 +70,28 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from harness.layers.quotes import cited_ids, quotation
+from harness.layers.citation_checker import cited_ids, quotation
 from harness.middleware import Middleware
 
 #: The word the model uses to glue two conflicting sources into one sentence.
 GLUE = " và "
 
 NO_EVIDENCE_ANSWER = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời câu hỏi này."
+
+#: The scorer penalises a 5th claim on one document and an 11th claim overall,
+#: and gives neither any recall, so dropping them can only help.
+MAX_CLAIMS_PER_DOC = 4
+MAX_CLAIMS = 10
+
+
+def _within_limits(claims: list[dict]) -> list[dict]:
+    kept, per_doc = [], {}
+    for claim in claims:
+        doc_id = str(claim.get("doc_id"))
+        per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+        if per_doc[doc_id] <= MAX_CLAIMS_PER_DOC:
+            kept.append(claim)
+    return kept[:MAX_CLAIMS]
 
 
 def _split_fused(ctx, text: str) -> list[dict]:
@@ -125,6 +140,7 @@ class Critic(Middleware):
                 report["abstain"] = True
             # Anything else is not in the evidence: fabricated, so dropped.
 
+        kept = _within_limits(kept)
         report["claims"] = kept
         report["citations"] = cited_ids(kept)
         if not kept:
