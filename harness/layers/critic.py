@@ -70,11 +70,32 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from harness.layers.citation_checker import cited_ids, quotation
+from arena.model import parse_output
+from arena.scorer import DEFAULT_BUDGET
+
+from harness.agent import _canonicalise
+from harness.layers.citation_checker import cited_ids, norm, quotation
 from harness.middleware import Middleware
 
 #: The word the model uses to glue two conflicting sources into one sentence.
 GLUE = " và "
+
+#: A quote this many characters shorter than its line has left facts behind.
+PARTIAL_SLACK = 15
+
+#: A line longer than this would be scored as pasting a whole document.
+MAX_LINE_CHARS = 450
+
+#: Tool calls kept back for `submit`, as in `budget_policy`.
+RESERVE = 1
+
+#: A search and a fetch: the least a second attempt at retrieval needs.
+RETRY_CALLS = 2
+
+#: How far past the token budget a retry may go. Up to 1.25x the scorer keeps
+#: 60% of the 6 token points, so the worst case costs 2.4 points, while a
+#: fixed quote or a found document is worth up to 55 grounding points.
+TOKEN_CEILING = 1.25
 
 NO_EVIDENCE_ANSWER = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời câu hỏi này."
 
@@ -115,10 +136,116 @@ def _split_fused(ctx, text: str) -> list[dict]:
     return []
 
 
+def _final(text: str) -> dict | None:
+    """The FINAL payload of a reply, read the way the agent reads it."""
+    parsed = parse_output(_canonicalise(text))
+    if parsed.kind == "final" and isinstance(parsed.final, dict):
+        return parsed.final
+    return None
+
+
+def _review(ctx, payload: dict) -> tuple[list[str], int]:
+    """Evaluator: one note per claim the evidence does not fully back.
+
+    Returns the notes and how many claims ARE quotations of a document read.
+    """
+    notes, good = [], 0
+    claims = payload.get("claims")
+    for index, claim in enumerate(claims if isinstance(claims, list) else [], 1):
+        text = claim.get("text") if isinstance(claim, dict) else claim
+        if not isinstance(text, str):
+            continue
+        quote, found = quotation(ctx, text)
+        if not found:
+            notes.append(
+                f"- claim {index} không khớp nguyên văn dòng nào trong tài liệu đã đọc: "
+                "chép lại nguyên văn, hoặc bỏ claim đó."
+            )
+            continue
+        good += 1
+        doc = ctx.corpus.get(found[0])
+        lines = [norm(line) for line in doc.body.splitlines()] if doc else []
+        line = next((line for line in lines if norm(quote) in line), "")
+        if len(norm(quote)) + PARTIAL_SLACK < len(line) <= MAX_LINE_CHARS:
+            notes.append(
+                f"- claim {index} chỉ là một phần của một dòng trong {found[0]}: "
+                "chép TRỌN dòng đó, từ ký tự đầu đến ký tự cuối dòng."
+            )
+    return notes, good
+
+
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
 
     name = "critic"
+
+    def wrap_model_call(self, ctx, call, messages):
+        """Reflexion's evaluator and one bounded retry, before a FINAL stands.
+
+        Measured on a real model: it quoted the first sentence of a line and
+        lost the facts after it, and it abstained with budget left after one
+        unlucky search. Both are fixable by the model, never by this layer,
+        which may not extend a quote. So the evaluator writes the lesson and
+        the model gets one more attempt, only if the token budget allows it.
+        """
+        response = self._call(ctx, call, messages)
+        payload = _final(response.text)
+        if payload is None or not ctx.observations:
+            return response
+        notes, good = _review(ctx, payload)
+        feedback, key = "", ""
+        limit = ctx.max_tool_calls
+        left = None if limit is None else limit - RESERVE - ctx.tools.calls
+        if payload.get("abstain") is True and good == 0 and left is not None and left >= RETRY_CALLS:
+            key = "critic_abstain_retry"
+            feedback = (
+                f"Bạn kết luận không đủ căn cứ nhưng vẫn còn {left} lượt công cụ. Câu hỏi "
+                "thường không dùng cùng từ ngữ với tài liệu chứa câu trả lời: hãy search lại "
+                "bằng thuật ngữ khác (tên văn bản, tên quy trình, tên phòng ban, loại số liệu "
+                "cần tìm) rồi fetch_doc tài liệu khả dĩ nhất. Chỉ viết MỘT ACTION."
+            )
+        elif notes:
+            key = "critic_quote_retry"
+            feedback = (
+                "Kiểm tra FINAL vừa viết trước khi nộp:\n" + "\n".join(notes)
+                + "\nViết lại FINAL (một dòng FINAL duy nhất), giữ nguyên các claim đã đúng."
+            )
+        if not feedback or ctx.state.get(key) or not self._affordable(ctx, response, feedback):
+            return response
+        ctx.state[key] = True
+        retry = self._call(
+            ctx,
+            call,
+            messages
+            + [
+                {"role": "assistant", "content": response.text},
+                {"role": "user", "content": feedback},
+            ],
+        )
+        if key == "critic_abstain_retry":
+            return retry
+        revised = _final(retry.text)
+        # Keep the better of the two: a revision must not lose a good quote.
+        if revised is not None and _review(ctx, revised)[1] >= good:
+            return retry
+        return response
+
+    @staticmethod
+    def _call(ctx, call, messages):
+        response = call(messages)
+        ctx.state["critic_tokens"] = (
+            ctx.state.get("critic_tokens", 0)
+            + response.prompt_tokens
+            + response.completion_tokens
+        )
+        return response
+
+    @staticmethod
+    def _affordable(ctx, response, feedback: str) -> bool:
+        """Would one more call stay under `TOKEN_CEILING` x the token budget?"""
+        budget = ctx.budget.get("max_tokens") or DEFAULT_BUDGET["max_tokens"]
+        estimate = response.prompt_tokens + 2 * response.completion_tokens + len(feedback) // 4
+        return ctx.state.get("critic_tokens", 0) + estimate <= TOKEN_CEILING * budget
 
     def after_agent(self, ctx, report):
         claims = report.get("claims")

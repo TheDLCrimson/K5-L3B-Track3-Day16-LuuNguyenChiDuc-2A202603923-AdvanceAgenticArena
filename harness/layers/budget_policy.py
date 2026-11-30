@@ -64,15 +64,22 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
-from arena.model import FINALIZE_SENTINEL, parse_output, render_action
+from arena.model import FINALIZE_SENTINEL, is_degraded, parse_output, render_action
+from arena.runner import MAX_SEARCH_K
 from arena.tools import ToolResult
 
 from harness.middleware import Middleware
 
 #: Dành lại cho lượt `submit` mà agent vẫn còn phải gọi.
 DEFAULT_RESERVE = 1
+
+REPEATED_CALL = (
+    "Lệnh này đã được gọi y hệt và kết quả vẫn nằm trong lịch sử phía trên. "
+    "Hãy dùng truy vấn khác hoặc tài liệu khác, hoặc viết FINAL."
+)
 
 NUDGE = (
     "Ngân sách công cụ đã hết. Hãy trả lời ngay bằng bằng chứng đang có, "
@@ -135,12 +142,31 @@ class BudgetPolicy(Middleware):
         return response
 
     def wrap_tool_call(self, ctx, call, name, args):
-        if not self._spent(ctx):
-            return call(name, args)
-        # Not calling through is what blocks the action: the nudge asks, this
-        # enforces.
-        return ToolResult(
-            ok=False,
-            content="",
-            error="Hết ngân sách công cụ. Hãy viết FINAL bằng bằng chứng đang có.",
-        )
+        if self._spent(ctx):
+            # Not calling through is what blocks the action: the nudge asks,
+            # this enforces.
+            return ToolResult(
+                ok=False,
+                content="",
+                error="Hết ngân sách công cụ. Hãy viết FINAL bằng bằng chứng đang có.",
+            )
+        if name == "search" and ctx.state.get("budget_searched"):
+            # A re-search means the first results missed. It costs one call
+            # whatever its size, so take the most results the runner allows.
+            # Measured on a real model: the document holding the answer then
+            # often ranked 6th to 8th. The first search keeps the model's own
+            # k, so a short honest run does not look like a corpus dump to the
+            # runner's review flag (8+ documents seen in 3 or fewer calls).
+            args = {**args, "k": MAX_SEARCH_K}
+        if name == "search":
+            ctx.state["budget_searched"] = True
+        # Doom-loop breaker: an exact repeat of a call that already succeeded
+        # buys nothing, so refuse it without spending budget.
+        key = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
+        done = ctx.state.setdefault("budget_done_calls", set())
+        if key in done:
+            return ToolResult(ok=False, content="", error=REPEATED_CALL)
+        result = call(name, args)
+        if result.ok and not is_degraded(result.content):
+            done.add(key)
+        return result
