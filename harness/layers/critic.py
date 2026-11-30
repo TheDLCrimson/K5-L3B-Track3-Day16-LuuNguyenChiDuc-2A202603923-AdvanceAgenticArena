@@ -70,7 +70,34 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers.quotes import cited_ids, quotation
 from harness.middleware import Middleware
+
+#: The word the model uses to glue two conflicting sources into one sentence.
+GLUE = " và "
+
+NO_EVIDENCE_ANSWER = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời câu hỏi này."
+
+
+def _split_fused(ctx, text: str) -> list[dict]:
+    """Cut a sentence glued from two documents back into its two quotations.
+
+    A cut counts only if BOTH halves are quotations and they can be cited to
+    two different documents. Returns `[]` when no cut qualifies.
+    """
+    start = text.find(GLUE)
+    while start != -1:
+        left, left_ids = quotation(ctx, text[:start])
+        right, right_ids = quotation(ctx, text[start + len(GLUE) :])
+        for first in left_ids:
+            for second in right_ids:
+                if first != second:
+                    return [
+                        {"text": left, "doc_id": first},
+                        {"text": right, "doc_id": second},
+                    ]
+        start = text.find(GLUE, start + 1)
+    return []
 
 
 class Critic(Middleware):
@@ -79,16 +106,30 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        claims = claims if isinstance(claims, list) else []
+        kept = []
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            quote, _ = quotation(ctx, claim["text"])
+            if quote:
+                # Unchanged, or trimmed at the ends. The citation is left to
+                # `citation_checker`.
+                kept.append({**claim, "text": quote})
+                continue
+            halves = _split_fused(ctx, claim["text"])
+            if halves:
+                # Two sources glued into one sentence: show both, decide neither.
+                kept.extend(halves)
+                report["abstain"] = True
+            # Anything else is not in the evidence: fabricated, so dropped.
+
+        report["claims"] = kept
+        report["citations"] = cited_ids(kept)
+        if not kept:
+            report["abstain"] = True
+            if claims:
+                # The old answer was built on the claims we just rejected.
+                report["answer"] = NO_EVIDENCE_ANSWER
+        return report
